@@ -75,6 +75,8 @@ func parseLaunch(args []string, out io.Writer, values map[string][]string) (conf
 	fs.DurationVar(&cfg.DrainTimeout, "green-blue.timeout", config.GreenBlueTimeout, "maximum time to drain old requests")
 	fs.BoolVar(&tailscale, "T", false, "expose app port via Tailscale Serve")
 	fs.BoolVar(&tailscaleWithProxy, "TT", false, "expose proxy port via Tailscale Serve (defaults to -p PORT:?, or ?:?)")
+	fs.BoolVar(&cfg.NoWatch, "no-watch", false, "disable filesystem watching")
+	fs.BoolVar(&cfg.NoCtl, "no-ctl", false, "disable the local control socket")
 	fs.Var(&excludes, "exclude", "path exclude, repeatable")
 	fs.Var(&excludeGlobs, "exclude.glob", "glob exclude, repeatable")
 	fs.Var(&optins, "optin", "opt-in feature, repeatable (comments, sounds, dev)")
@@ -255,7 +257,7 @@ func envDisabled(name string) bool {
 	return err == nil && !enabled
 }
 
-const usageText = `Usage: gust -e <cmd> [-e <cmd>]... [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
+const usageText = `Usage: gust -e <cmd> [-e <cmd>]... [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--no-watch] [--no-ctl] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
   -e <cmd>              required; separate /bin/sh -c commands run in order, fail-fast;
@@ -272,6 +274,8 @@ Flags:
   -T                    expose proxy port, or app port without proxy, via Tailscale Serve
   -TT                   enable Tailscale Serve and proxy; app uses PORT or a free port,
                         proxy uses a free port; explicit -p wins
+  --no-watch           disable file watching; rerun with r or gust ctl rerun
+  --no-ctl             disable the local control socket; terminal keys still work
   --exclude <path>      exclude path prefix from file watching; repeatable
   --exclude.glob <glob> exclude matching paths from file watching; repeatable
   --optin <feature>     enable optional feature; repeatable: comments, sounds, dev

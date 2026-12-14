@@ -125,6 +125,7 @@ type StartupConfig struct {
 	HasAppPort   bool
 	AppPort      int
 	ProxyEnabled bool
+	NoWatch      bool
 	ProxyPort    int
 	HealthPath   string
 	TailscaleURL string
@@ -163,6 +164,9 @@ func (l *Logger) PrintStartup(cfg StartupConfig, socketPath string, keysEnabled 
 			l.startupURL("health check", fmt.Sprintf("http://127.0.0.1:%d%s", cfg.AppPort, cfg.HealthPath))
 		}
 	}
+	if cfg.NoWatch {
+		l.Printf("filesystem watching disabled")
+	}
 	if socketPath != "" {
 		l.startupBlank()
 		l.Printf("socket (control): %s", socketPath)
@@ -171,7 +175,9 @@ func (l *Logger) PrintStartup(cfg StartupConfig, socketPath string, keysEnabled 
 		l.startupBlank()
 		l.startupLine("Keys", ansiBold)
 		l.printKey("r", "rerun")
-		l.printKey("s", "pause/resume auto-reload")
+		if !cfg.NoWatch {
+			l.printKey("s", "pause/resume auto-reload")
+		}
 		l.printKey("i", "toggle info logs")
 		if cfg.ProxyEnabled {
 			l.printKey("D", "toggle debug lines")

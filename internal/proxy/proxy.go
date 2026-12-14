@@ -23,6 +23,7 @@ import (
 	"github.com/dector/gust/internal/config"
 	"github.com/dector/gust/internal/coordinator"
 	"github.com/dector/gust/internal/logger"
+	"github.com/dector/gust/internal/protocol"
 )
 
 // Server is Gust's development HTTP proxy.
@@ -487,9 +488,11 @@ func (s *Server) serveInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "status unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	autoReload := "active"
-	if status.AutoReloadPaused {
-		autoReload = "paused"
+	autoReload := protocol.AutoReloadActive
+	if status.AutoReloadDisabled {
+		autoReload = protocol.AutoReloadDisabled
+	} else if status.AutoReloadPaused {
+		autoReload = protocol.AutoReloadPaused
 	}
 	info := browserInfo{
 		Status:     string(status.State),

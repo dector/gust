@@ -18,6 +18,8 @@ var fields = []struct {
 }{
 	{"health", "h", parser.ValueTypeString},
 	{"sleep", "sleep", parser.ValueTypeString},
+	{"no-watch", "no-watch", parser.ValueTypeBoolean},
+	{"no-ctl", "no-ctl", parser.ValueTypeBoolean},
 	{"opt-in", "optin", parser.ValueTypeString},
 	{"legacy-comment-anchors", "legacy-comment-anchors", parser.ValueTypeBoolean},
 	{"legacy-comment-text", "legacy-comment-text", parser.ValueTypeBoolean},

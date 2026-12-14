@@ -78,7 +78,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !resp.OK {
-		fmt.Fprintf(stderr, "gust ctl: %s\n", resp.Error)
+		if resp.Error == protocol.ErrAutoReloadDisabled {
+			fmt.Fprintln(stderr, "gust ctl: filesystem watching is disabled (--no-watch)")
+		} else {
+			fmt.Fprintf(stderr, "gust ctl: %s\n", resp.Error)
+		}
 		return 1
 	}
 	printResponse(stdout, verb, resp)

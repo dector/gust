@@ -62,8 +62,11 @@ type Server struct {
 	removeOnce   sync.Once
 }
 
-// Start creates and serves Gust's local control socket.
+// Start creates and serves Gust's local control socket unless disabled.
 func Start(ctx context.Context, cfg config.Config, log *logger.Logger, ctl control, stores ...commentStore) (*Server, error) {
+	if cfg.NoCtl {
+		return nil, nil
+	}
 	primaryPath, err := Path(cfg.Root)
 	if err != nil {
 		return nil, err
@@ -126,6 +129,9 @@ func Dir() string {
 
 // SetTailscaleURL publishes the URL reported by Tailscale Serve.
 func (s *Server) SetTailscaleURL(url string) {
+	if s == nil {
+		return
+	}
 	s.urlMu.Lock()
 	s.tailscaleURL = url
 	s.urlMu.Unlock()
@@ -338,11 +344,19 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, ctl control, store c
 	case protocol.ActionPause, protocol.ActionResume:
 		paused := req.Action == protocol.ActionPause
 		state, err := ctl.SetAutoReload(ctx, paused)
+		if errors.Is(err, coordinator.ErrAutoReloadDisabled) {
+			if paused {
+				_ = enc.Encode(protocol.Response{OK: true, AutoReload: protocol.AutoReloadDisabled})
+			} else {
+				_ = enc.Encode(protocol.Response{OK: false, Error: protocol.ErrAutoReloadDisabled})
+			}
+			return
+		}
 		if err != nil {
 			_ = enc.Encode(protocol.Response{OK: false, Error: protocol.ErrShuttingDown})
 			return
 		}
-		_ = enc.Encode(protocol.Response{OK: true, AutoReload: autoReloadValue(state)})
+		_ = enc.Encode(protocol.Response{OK: true, AutoReload: autoReloadValue(state, false)})
 	case protocol.ActionStatus:
 		status, err := ctl.Status(ctx)
 		if err != nil {
@@ -361,7 +375,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn, ctl control, store c
 			AppPort:      status.AppPort,
 			ProxyPort:    status.ProxyPort,
 			Version:      status.Version,
-			AutoReload:   autoReloadValue(status.AutoReloadPaused),
+			AutoReload:   autoReloadValue(status.AutoReloadPaused, status.AutoReloadDisabled),
 		}
 		if exit := status.Process.LastExit; exit != nil {
 			resp.LastExit = &protocol.ExitSummary{
@@ -506,7 +520,10 @@ func commentMutationResponse(c comments.Comment, err error) protocol.Response {
 	}
 }
 
-func autoReloadValue(paused bool) string {
+func autoReloadValue(paused, disabled bool) string {
+	if disabled {
+		return protocol.AutoReloadDisabled
+	}
 	if paused {
 		return protocol.AutoReloadPaused
 	}

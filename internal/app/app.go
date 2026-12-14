@@ -142,9 +142,13 @@ func Run(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	var toggleAutoReload func()
+	if !cfg.NoWatch {
+		toggleAutoReload = func() { coord.ToggleAutoReload() }
+	}
 	termCtl := term.New(os.Stdin, log,
 		func() { coord.Trigger(coordinator.TriggerManual, "keyboard") },
-		func() { coord.ToggleAutoReload() },
+		toggleAutoReload,
 		toggleDebug,
 		func() { coord.ToggleInfo() },
 		func() {
@@ -160,6 +164,7 @@ func Run(ctx context.Context, args []string) error {
 		HasAppPort:   cfg.HasAppPort,
 		AppPort:      cfg.AppPort,
 		ProxyEnabled: cfg.ProxyEnabled,
+		NoWatch:      cfg.NoWatch,
 		ProxyPort:    cfg.ProxyPort,
 		HealthPath:   cfg.HealthPath,
 		TailscaleURL: tailscaleURL,

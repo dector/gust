@@ -24,14 +24,16 @@ const (
 
 // Auto-reload states returned in Response.AutoReload.
 const (
-	AutoReloadActive = "active"
-	AutoReloadPaused = "paused"
+	AutoReloadActive   = "active"
+	AutoReloadPaused   = "paused"
+	AutoReloadDisabled = "disabled"
 )
 
 // Error codes returned in Response.Error.
 const (
 	ErrInvalidRequest      = "invalid_request"
 	ErrShuttingDown        = "shutting_down"
+	ErrAutoReloadDisabled  = "auto_reload_disabled"
 	ErrNoFailureLogs       = "no_failure_logs"
 	ErrCommentStore        = "comment_store_error"
 	ErrCommentsDisabled    = "comments_disabled"

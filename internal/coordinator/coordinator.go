@@ -28,6 +28,9 @@ const (
 	TriggerWake    TriggerSource = "wake"
 )
 
+// ErrAutoReloadDisabled indicates that the filesystem watcher was disabled at launch.
+var ErrAutoReloadDisabled = errors.New("filesystem watching is disabled (--no-watch)")
+
 type internalState string
 
 const (
@@ -65,6 +68,8 @@ type Status struct {
 
 	// AutoReloadPaused reports whether filesystem auto-reload is paused.
 	AutoReloadPaused bool
+	// AutoReloadDisabled reports whether filesystem watching was disabled at launch.
+	AutoReloadDisabled bool
 
 	// LastTrigger identifies what caused the most recent restart.
 	LastTrigger TriggerSource
@@ -346,7 +351,7 @@ func (c *Coordinator) Trigger(source TriggerSource, reason string) bool {
 
 // ToggleAutoReload pauses or resumes restarts caused by filesystem watcher events.
 func (c *Coordinator) ToggleAutoReload() bool {
-	if c.isShuttingDown() {
+	if c.cfg.NoWatch || c.isShuttingDown() {
 		return false
 	}
 	return c.send(autoReloadToggleEvent{})
@@ -382,6 +387,9 @@ func (c *Coordinator) Status(ctx context.Context) (Status, error) {
 func (c *Coordinator) SetAutoReload(ctx context.Context, paused bool) (bool, error) {
 	if c.isShuttingDown() {
 		return false, errors.New("coordinator stopped")
+	}
+	if c.cfg.NoWatch {
+		return false, ErrAutoReloadDisabled
 	}
 	reply := make(chan bool, 1)
 	if !c.send(setAutoReloadRequest{paused: paused, reply: reply}) {
@@ -474,7 +482,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 
 	var watchCancel context.CancelFunc
 	var fsWatcher *watcher.Watcher
-	if c.cfg.Root != "" {
+	if !c.cfg.NoWatch && c.cfg.Root != "" {
 		watchCtx, cancel := context.WithCancel(ctx)
 		watchCancel = cancel
 		w, err := watcher.Start(watchCtx, c.cfg.Root, c.cfg.Excludes, c.cfg.ExcludeGlobs, c.log)
@@ -802,7 +810,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					continue
 				}
 				if ev.source == TriggerFS {
-					if fsSuppressRun || beforeWorker || afterWorker {
+					if c.cfg.NoWatch || fsSuppressRun || beforeWorker || afterWorker {
 						continue
 					}
 					fsTriggerReason = ev.reason
@@ -1344,18 +1352,19 @@ func makeStatus(state internalState, proc childProcess, startedAt time.Time, las
 		process.LastExit = &exit
 	}
 	return Status{
-		State:            externalState(state),
-		PID:              pid,
-		AppPort:          cfg.AppPort,
-		ProxyPort:        cfg.ProxyPort,
-		Version:          version,
-		BrowserReady:     browser.Ready,
-		BrowserError:     browser.Error,
-		BrowserNotice:    browser.Notice,
-		AutoReloadPaused: autoReloadPaused,
-		LastTrigger:      lastTrigger,
-		LastReadyIn:      lastReadyIn,
-		Process:          process,
+		State:              externalState(state),
+		PID:                pid,
+		AppPort:            cfg.AppPort,
+		ProxyPort:          cfg.ProxyPort,
+		Version:            version,
+		BrowserReady:       browser.Ready,
+		BrowserError:       browser.Error,
+		BrowserNotice:      browser.Notice,
+		AutoReloadPaused:   autoReloadPaused,
+		AutoReloadDisabled: cfg.NoWatch,
+		LastTrigger:        lastTrigger,
+		LastReadyIn:        lastReadyIn,
+		Process:            process,
 	}
 }
 

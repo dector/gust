@@ -25,6 +25,8 @@ type Config struct {
 	HasAppPort      bool
 	ProxyPort       int
 	ProxyEnabled    bool
+	NoWatch         bool
+	NoCtl           bool
 	SleepAfter      time.Duration
 	GreenBlue       bool
 	DrainTimeout    time.Duration
