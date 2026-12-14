@@ -3,6 +3,7 @@ gust run - run and watch a command
 Usage:
   gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]...
        [-p <port>|<app:proxy>] [-h <path>] [-T|-TT]
+       [--green-blue] [--green-blue.timeout <duration>]
        [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
@@ -11,6 +12,10 @@ Flags:
   --e.after <cmd>       command to run after each start, repeatable
   -p <port>             set app port, or app:proxy ports; ? selects a free port
   -h <path>             check health endpoint at path; requires app port
+  --green-blue          experimental: start a replacement before stopping the old app;
+                        requires a proxy and -h
+  --green-blue.timeout <duration>
+                        maximum drain time (default 30s); requires --green-blue
   -T                    expose proxy port, or app port without proxy, via Tailscale Serve
   -TT                   enable Tailscale Serve and proxy; app uses PORT or a free port,
                         proxy uses a free port; explicit -p wins
@@ -28,6 +33,7 @@ Samples:
   gust -e 'go run ./cmd/server' --e.before 'templ generate' --e.before 'sqlc generate'
   gust -e 'go run ./cmd/server' --e.after 'notify-send reloaded'
   gust -e 'go run ./cmd/server' -p 8080:5000 -h /health
+  gust -e 'go run ./cmd/server' -p 8080:5000 -h /health --green-blue --green-blue.timeout 15s
   gust -e 'go run ./cmd/server' -p '?:?' -h /health -T
   gust -e 'go run ./cmd/server' -TT
   gust -e 'go run ./cmd/server' -p 8080 -h /health -T
@@ -52,6 +58,16 @@ its own port. With -TT and no -p, a non-empty inherited PORT sets the app port
 and must be valid; otherwise a stable free app port is selected. The proxy gets
 its own stable free port. Explicit -p overrides PORT.
 Port selection and app binding are not atomic; another process can take the port.
+
+Green-blue restarts: use the proxy URL, not the app port. The app must honor
+PORT and support two instances running at once. Gust starts the replacement
+on a different port and waits for its health check before routing new requests
+there. A failed check leaves the old instance serving. Requests and app
+connections already routed to the old instance can finish there until the
+drain timeout (a positive duration such as 15s or 15m). New requests go to the
+replacement even from existing tabs. Browser auto-reload waits for the drain;
+restarts requested during the drain are queued. Gust warns that this mode is
+experimental at startup.
 
 Tailscale: -T starts Serve after proxy setup, before app readiness checks.
 The proxy port is exposed when enabled;

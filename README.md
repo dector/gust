@@ -51,6 +51,8 @@ Flags:
 - `-p <port>`: optional app port, or `app:proxy` ports. `?` asks the OS for a free port (for example `-p '?'`, `-p '?:?'`, `-p '8080:?'`). `?` starts at a path-derived port and probes for a free one, so ports stay the same across launches when available. An empty proxy slot (`-p '?:'`) disables the proxy; an empty app slot cannot be proxied because Gust cannot discover the server's default port. Without `-p`, the app chooses its own port. When an app port is set, Gust passes it to the child as `PORT` (overriding any inherited `PORT`); the app must listen on that port. The proxy port is passed as `GUST_PROXY_PORT`. Without `-p` or `-TT`, Gust leaves `PORT` unchanged. There is a small race between choosing ports and the app/proxy binding them.
 - `-h <path>`: optional health endpoint. Requires an app port.
 - `--sleep <duration>`: stop the app after this much idle time (for example `15m`). Off by default. Requires a proxy (`-p app:proxy` or `-TT`).
+- `--green-blue`: enable [experimental green-blue restarts](#experimental-green-blue-restarts). Requires a proxy and `-h`.
+- `--green-blue.timeout <duration>`: maximum time to drain the old instance (default `30s`). Requires `--green-blue`.
 - `-T`: expose the reload-proxy port through Tailscale Serve when enabled; otherwise expose the app port. Requires `-p`; no argument.
 - `-TT`: enables Tailscale Serve and the proxy. Uses inherited `PORT` for the app server if non-empty; otherwise selects a stable free app port. The proxy always gets a separate stable free port. Invalid `PORT` values are rejected. If `-p` is also provided, its port selection wins and `-TT` acts as `-T`.
 - `--exclude <path>`: repeatable watched-path exclude.
@@ -77,6 +79,30 @@ same startup. If waking fails or times out, the proxy returns HTTP `503`.
 An explicit reload (`r` or `gust ctl rerun`) also wakes the app. File changes
 and requests sent directly to the app port don't. Waking starts a fresh process,
 so state stored only in memory is lost.
+
+### Experimental green-blue restarts
+
+```sh
+gust -e 'go run ./cmd/server' -p 8080:5000 -h /health \
+  --green-blue --green-blue.timeout 15s
+```
+
+Open the **proxy URL** (`http://127.0.0.1:5000` in this example), not the app
+port. Gust starts the replacement on a different port and switches new requests
+only after the replacement passes its health check. If the check fails, the
+old instance keeps serving. Your app must listen on the `PORT` Gust provides
+and support running two instances at once. Gust logs an experimental warning
+when the mode is enabled.
+
+Requests and connections already forwarded to the old instance, including app
+WebSockets and SSE streams, can finish there. All new requests go to the
+replacement, even from a tab that was already open. Gust stops the old instance
+when the last request or connection finishes, or cancels what remains when the
+drain timeout expires. Use a positive duration such as `15s` or `15m`; the
+default is `30s`.
+
+Gust delays browser auto-reload until the drain ends. If another restart is
+requested during the drain, Gust queues it rather than running a third instance.
 
 ## Developing Gust's own panel
 
