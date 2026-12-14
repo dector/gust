@@ -3,8 +3,7 @@ package docs
 
 import "embed"
 
-// Man holds the manual pages under docs/man: overview.txt, run.txt,
-// ctl.txt, and skill.txt.
+// Man holds the manual pages under docs/man.
 //
 //go:embed man/*.txt
 var Man embed.FS

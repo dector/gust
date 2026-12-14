@@ -22,9 +22,28 @@ func Parse(args []string) (config.Config, error) {
 // ParseWithOutput converts command-line arguments into a Gust configuration and
 // writes flag errors and usage to out.
 func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
+	return parseLaunch(args, out, nil)
+}
+
+// LaunchFlags validates launch arguments without consulting the environment,
+// working directory, or network. Map keys are explicitly supplied flag names
+// without dashes. Repeatable values are raw and ordered; scalars use their final
+// parsed value, including explicit false. The -p string is kept verbatim, and
+// -TT without -p assumes both port roles for validation without adding a key.
+func LaunchFlags(args []string) (map[string][]string, error) {
+	values := make(map[string][]string)
+	if _, err := parseLaunch(args, io.Discard, values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+// A non-nil values map selects static validation instead of runtime configuration.
+func parseLaunch(args []string, out io.Writer, values map[string][]string) (config.Config, error) {
 	if out == nil {
 		out = io.Discard
 	}
+	static := values != nil
 
 	var execs repeatableStrings
 	var excludes repeatableStrings
@@ -33,26 +52,16 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	var befores repeatableStrings
 	var afters repeatableStrings
 	var cfg config.Config
-	cfg.Info = os.Getenv("GUST_INFO") == "1"
-	// Value-based comment anchors are on by default. GUST_COMMENT_ANCHOR_V2=0
-	// or --legacy-comment-anchors switches back to the positional selectors.
-	legacyCommentAnchors := false
-	if value := strings.TrimSpace(os.Getenv("GUST_COMMENT_ANCHOR_V2")); value != "" {
-		if enabled, err := strconv.ParseBool(value); err == nil && !enabled {
-			legacyCommentAnchors = true
-		}
-	}
-	// Hint-based matching is the default on top of value-based anchors.
-	// GUST_COMMENT_ANCHOR_HINTS=0 or --legacy-comment-text keeps the earlier
-	// broad partial-text matching.
-	legacyCommentText := false
-	if value := strings.TrimSpace(os.Getenv("GUST_COMMENT_ANCHOR_HINTS")); value != "" {
-		if enabled, err := strconv.ParseBool(value); err == nil && !enabled {
-			legacyCommentText = true
-		}
+	var legacyCommentAnchors, legacyCommentText bool
+	if !static {
+		cfg.Info = os.Getenv("GUST_INFO") == "1"
+		// These environment settings opt out of the default value-based
+		// anchors and hint-based text matching, respectively.
+		legacyCommentAnchors = envDisabled("GUST_COMMENT_ANCHOR_V2")
+		legacyCommentText = envDisabled("GUST_COMMENT_ANCHOR_HINTS")
 	}
 	var portSpec string
-	var tailscaleWithProxy bool
+	var tailscale, tailscaleWithProxy bool
 
 	fs := flag.NewFlagSet("gust", flag.ContinueOnError)
 	fs.SetOutput(out)
@@ -64,7 +73,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	fs.DurationVar(&cfg.SleepAfter, "sleep", 0, "stop the app after this much proxy inactivity")
 	fs.BoolVar(&cfg.GreenBlue, "green-blue", false, "use experimental green-blue restarts")
 	fs.DurationVar(&cfg.DrainTimeout, "green-blue.timeout", config.GreenBlueTimeout, "maximum time to drain old requests")
-	fs.BoolVar(&cfg.Tailscale, "T", false, "expose app port via Tailscale Serve")
+	fs.BoolVar(&tailscale, "T", false, "expose app port via Tailscale Serve")
 	fs.BoolVar(&tailscaleWithProxy, "TT", false, "expose proxy port via Tailscale Serve (defaults to -p PORT:?, or ?:?)")
 	fs.Var(&excludes, "exclude", "path exclude, repeatable")
 	fs.Var(&excludeGlobs, "exclude.glob", "glob exclude, repeatable")
@@ -112,36 +121,41 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		}
 	}
 
-	if tailscaleWithProxy {
-		cfg.Tailscale = true
-		if portSpec == "" {
-			appPort := os.Getenv("PORT")
-			if appPort == "" {
-				appPort = "?"
-			} else if _, err := parsePort(appPort); err != nil {
-				fs.Usage()
-				return config.Config{}, fmt.Errorf("invalid PORT: %w", err)
+	cfg.Tailscale = tailscale || tailscaleWithProxy
+	effectivePortSpec := portSpec
+	if tailscaleWithProxy && effectivePortSpec == "" {
+		// Static validation assumes both roles without inheriting PORT.
+		appPort := "?"
+		if !static {
+			if inherited := os.Getenv("PORT"); inherited != "" {
+				if _, err := parsePort(inherited); err != nil {
+					fs.Usage()
+					return config.Config{}, fmt.Errorf("invalid PORT: %w", err)
+				}
+				appPort = inherited
 			}
-			portSpec = appPort + ":?"
+		}
+		effectivePortSpec = appPort + ":?"
+	}
+
+	if !static {
+		cfg.Root, err = filepath.Abs(".")
+		if err != nil {
+			return config.Config{}, err
 		}
 	}
 
-	root, err := filepath.Abs(".")
-	if err != nil {
-		return config.Config{}, err
-	}
-	cfg.Root = root
-
-	if portSpec != "" {
-		appPort, proxyPort, proxyEnabled, err := parsePortSpec(root, portSpec)
+	if effectivePortSpec != "" {
+		if static {
+			_, _, cfg.ProxyEnabled, err = parsePortRoles(effectivePortSpec)
+		} else {
+			cfg.AppPort, cfg.ProxyPort, cfg.ProxyEnabled, err = parsePortSpec(cfg.Root, effectivePortSpec)
+		}
 		if err != nil {
 			fs.Usage()
 			return config.Config{}, err
 		}
-		cfg.AppPort = appPort
 		cfg.HasAppPort = true
-		cfg.ProxyPort = proxyPort
-		cfg.ProxyEnabled = proxyEnabled
 	}
 
 	var sleepSet, drainTimeoutSet bool
@@ -224,7 +238,21 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	}
 	cfg.ExcludeGlobs = cleanedExcludeGlobs
 
+	if static {
+		fs.Visit(func(f *flag.Flag) {
+			if repeated, ok := f.Value.(*repeatableStrings); ok {
+				values[f.Name] = *repeated
+			} else {
+				values[f.Name] = []string{f.Value.String()}
+			}
+		})
+	}
 	return cfg, nil
+}
+
+func envDisabled(name string) bool {
+	enabled, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+	return err == nil && !enabled
 }
 
 const usageText = `Usage: gust -e <cmd> [-e <cmd>]... [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
@@ -275,7 +303,9 @@ func cleanCommands(values []string, flagName string) ([]string, error) {
 	return cleaned, nil
 }
 
-func parsePortSpec(root, spec string) (appPort int, proxyPort int, proxyEnabled bool, err error) {
+// parsePortRoles validates a non-empty spec without probing. A zero port
+// denotes a dynamic port if its role is enabled.
+func parsePortRoles(spec string) (appPort int, proxyPort int, proxyEnabled bool, err error) {
 	if strings.Count(spec, ":") > 1 {
 		return 0, 0, false, fmt.Errorf("invalid -p value %q", spec)
 	}
@@ -285,7 +315,6 @@ func parsePortSpec(root, spec string) (appPort int, proxyPort int, proxyEnabled 
 		return 0, 0, false, errors.New("invalid app port: proxy requires a known app port; use ? for a free port")
 	}
 	proxyEnabled = len(parts) == 2 && parts[1] != ""
-	// Resolve fixed ports first so a random app port can avoid a fixed proxy.
 	if parts[0] != "?" {
 		appPort, err = parsePort(parts[0])
 		if err != nil {
@@ -301,13 +330,22 @@ func parsePortSpec(root, spec string) (appPort int, proxyPort int, proxyEnabled 
 	if proxyEnabled && appPort != 0 && appPort == proxyPort {
 		return 0, 0, false, errors.New("proxy port must differ from app port")
 	}
-	if parts[0] == "?" {
+	return appPort, proxyPort, proxyEnabled, nil
+}
+
+func parsePortSpec(root, spec string) (appPort int, proxyPort int, proxyEnabled bool, err error) {
+	appPort, proxyPort, proxyEnabled, err = parsePortRoles(spec)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	// Fixed ports are already known, so a dynamic app can avoid a fixed proxy.
+	if appPort == 0 {
 		appPort, err = stablePort(root, "app", proxyPort)
 		if err != nil {
 			return 0, 0, false, fmt.Errorf("select app port: %w", err)
 		}
 	}
-	if proxyEnabled && parts[1] == "?" {
+	if proxyEnabled && proxyPort == 0 {
 		proxyPort, err = stablePort(root, "proxy", appPort)
 		if err != nil {
 			return 0, 0, false, fmt.Errorf("select proxy port: %w", err)

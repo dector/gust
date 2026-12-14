@@ -1,0 +1,65 @@
+gust spec - convert Gust launch commands to and from KDL2
+
+Usage:
+  gust spec import -- <gust-args...>  print a KDL2 launch spec
+  gust spec export <file.kdl|->       validate and print a shell command (- reads stdin)
+  gust spec --help
+
+Samples:
+  gust spec import -- -e 'npm run build' -e 'npm run preview' > gust.kdl
+  gust spec export gust.kdl
+
+Import takes the arguments after gust, not a quoted command line. Export
+prints a shell-quoted command. Neither command starts an app, probes for
+ports, or contacts a running Gust instance. Conversion preserves launch
+behavior, not exact flag spelling or shell quoting. Environment variables
+and the working directory remain the responsibility of the caller.
+
+Example spec:
+  gust version=1 {
+      run {
+          commands {
+              before {
+                  sh "test -f server.py"
+                  sh "uv run python -m py_compile server.py"
+              }
+              exec "echo 'Starting the Gust demo'"
+              exec "uv run server.py"
+              after {
+                  sh "echo 'Demo started'"
+              }
+          }
+          ports app="auto" proxy="auto"
+          health "/health"
+          opt-in "comments"
+          exclude {
+              path ".venv"
+              path "__pycache__"
+              glob "*.swp"
+          }
+      }
+  }
+
+Spec fields:
+  commands: required. Each exec becomes a separate -e. A block like
+            exec parallel=#false { sh "one"; sh "two"; } is equivalent
+            to repeated exec nodes. Parallel execution is not supported.
+            before and after contain ordered sh nodes (one flag per hook).
+  ports:    required app property when present; optional proxy property.
+            Ports are integers or "auto" (?). proxy="off" emits an empty
+            proxy slot; omitting the entire ports node leaves -p unset.
+  health:   health-check path string.
+  sleep:    idle timeout string; requires a proxy.
+  green-blue: enable experimental green-blue restarts; requires a proxy
+              and health endpoint. Optional drain-timeout="15s" property.
+  tailscale: "serve" for -T or "auto-proxy" for -TT. With -TT and no
+             ports node, Gust still uses PORT when it launches.
+  exclude:  path and glob nodes; one flag per entry.
+  opt-in:   "comments", "sounds", or "dev"; repeatable.
+  legacy-comment-anchors, legacy-comment-text, verbose: KDL2 booleans
+             (#true or #false). Omit legacy fields to inherit defaults.
+
+Put a newline after a child block rather than a semicolon after its closing
+brace (a limitation of the current KDL parser).
+
+Only launch specs are supported; ctl, man, and skill are not convertible.

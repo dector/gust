@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,96 @@ import (
 
 	"github.com/dector/nettw"
 )
+
+func TestLaunchFlagsExplicitValues(t *testing.T) {
+	t.Setenv("GUST_COMMENT_ANCHOR_V2", "0")
+	t.Setenv("GUST_COMMENT_ANCHOR_HINTS", "0")
+	got, err := LaunchFlags([]string{
+		"-e", "  setup, one  ", "--e.before=prepare", "-v", "-e=run",
+		"--e.before", "prepare again", "--e.after", "notify",
+		"--exclude", "./one/../two", "--exclude", "three",
+		"--exclude.glob", "./assets/*.tmp", "--exclude.glob", "*.bak",
+		"--optin", "comments", "--optin=sounds", "--optin", "comments",
+		"-p", "8080", "-p=?:?", "-h=/health", "--sleep=60s",
+		"--green-blue=1", "--green-blue.timeout=1000ms", "-v=0",
+		"--legacy-comment-anchors=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"e": {"  setup, one  ", "run"}, "e.before": {"prepare", "prepare again"}, "e.after": {"notify"},
+		"exclude": {"./one/../two", "three"}, "exclude.glob": {"./assets/*.tmp", "*.bak"},
+		"optin": {"comments", "sounds", "comments"},
+		"p":     {"?:?"}, "h": {"/health"}, "sleep": {"1m0s"}, "green-blue": {"true"},
+		"green-blue.timeout": {"1s"}, "v": {"false"}, "legacy-comment-anchors": {"false"},
+	}
+	if !maps.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Fatalf("LaunchFlags = %#v, want %#v", got, want)
+	}
+}
+
+func TestLaunchFlagsPreservesPortSpec(t *testing.T) {
+	for _, spec := range []string{"?", "?:", "?:?", "?:05000", "+8080:?", "8080:", ""} {
+		t.Run(spec, func(t *testing.T) {
+			got, err := LaunchFlags([]string{"-e", "run", "-p", spec})
+			if err != nil || !slices.Equal(got["p"], []string{spec}) {
+				t.Fatalf("LaunchFlags -p %q = %v, %v", spec, got, err)
+			}
+		})
+	}
+}
+
+func TestLaunchFlagsTailscaleProxyWithoutPort(t *testing.T) {
+	t.Setenv("PORT", "invalid")
+	got, err := LaunchFlags([]string{
+		"-e", "run", "-TT", "-T=false", "--sleep=1m", "-h=/health", "--green-blue",
+		"--optin=dev", "--optin=comments",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["p"]; ok {
+		t.Fatalf("LaunchFlags unexpectedly added p: %v", got)
+	}
+	if !slices.Equal(got["T"], []string{"false"}) || !slices.Equal(got["TT"], []string{"true"}) {
+		t.Fatalf("LaunchFlags did not preserve T and TT: %v", got)
+	}
+}
+
+func TestLaunchFlagsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "missing required -e"},
+		{[]string{"-e", "run", "-e="}, "non-empty command"},
+		{[]string{"-e", "run", "extra"}, "unexpected argument"},
+		{[]string{"-e", "run", "--unknown"}, "flag provided but not defined"},
+		{[]string{"-e", "run", "--e.after= "}, "non-empty command"},
+		{[]string{"-e", "run", "--exclude=/tmp"}, "must be relative"},
+		{[]string{"-e", "run", "--exclude.glob=["}, "invalid syntax"},
+		{[]string{"-e", "run", "--optin=unknown"}, "unknown --optin"},
+		{[]string{"-e", "run", "--optin=dev", "-TT"}, "requires --optin comments"},
+		{[]string{"-e", "run", "-p=8080:08080"}, "proxy port must differ"},
+		{[]string{"-e", "run", "-p=?:65536"}, "invalid proxy port"},
+		{[]string{"-e", "run", "-p=:?"}, "invalid app port"},
+		{[]string{"-e", "run", "-T"}, "-T requires -p"},
+		{[]string{"-e", "run", "-h=/health", "-TT=false"}, "-h requires -p"},
+		{[]string{"-e", "run", "-h=health", "-TT"}, "starting with /"},
+		{[]string{"-e", "run", "--sleep=0s", "-TT"}, "requires a positive duration"},
+		{[]string{"-e", "run", "--sleep=1m", "-TT", "-p=?:"}, "requires a proxy port"},
+		{[]string{"-e", "run", "--green-blue", "-TT"}, "and a health endpoint"},
+		{[]string{"-e", "run", "--green-blue.timeout=1s"}, "requires --green-blue"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			got, err := LaunchFlags(tc.args)
+			if got != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LaunchFlags(%q) = %v, %v; want nil and error containing %q", tc.args, got, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestParseRequiredExec(t *testing.T) {
 	var out bytes.Buffer

@@ -68,6 +68,19 @@ Flags:
 
 `--exclude.glob` values use Go filepath glob syntax and are matched against both the project-relative path and the file basename. The pattern must match the whole value. `*` does not cross `/`, so `assets/*.tmp` matches `assets/cache.tmp` but not `assets/nested/cache.tmp`. A basename glob like `*_templ.go` matches files with that name pattern in any directory.
 
+### Convert launch commands to KDL2
+
+```sh
+gust spec import -- -e 'npm run build' -e 'npm run preview' > gust.kdl
+gust spec export gust.kdl
+# gust -e 'npm run build' -e 'npm run preview'
+```
+
+Import takes Gust arguments after `--`. Export validates the spec and prints a
+shell-quoted command; pass `-` to read KDL from stdin. Neither command runs the
+app. Repeated `exec` nodes become ordered `-e` flags. See `gust man spec` for the
+file format and grouped hooks and exclusions. Only launch commands are supported.
+
 ### Stop idle apps with `--sleep`
 
 Gust starts the app immediately. The idle countdown starts when the app is

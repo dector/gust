@@ -164,6 +164,30 @@ func socketRequest(t *testing.T, root string, req map[string]string) map[string]
 	return resp
 }
 
+func TestSpecRoundTripDoesNotLaunch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	importCmd := exec.CommandContext(ctx, gustBin, "spec", "import", "--", "-e", "touch launched", "-e", "sleep 30", "-TT")
+	importCmd.Dir = root
+	importCmd.Env = append(os.Environ(), "PORT=invalid")
+	kdl, err := importCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("import: %v: %s", err, kdl)
+	}
+	exportCmd := exec.CommandContext(ctx, gustBin, "spec", "export", "-")
+	exportCmd.Stdin = bytes.NewReader(kdl)
+	exportCmd.Dir = root
+	exportCmd.Env = importCmd.Env
+	out, err := exportCmd.CombinedOutput()
+	if err != nil || string(out) != "gust -e 'touch launched' -e 'sleep 30' -TT\n" {
+		t.Fatalf("export: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "launched")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("launch marker stat: %v; want not exist", err)
+	}
+}
+
 func TestGenericRerunnerWithoutPort(t *testing.T) {
 	root := t.TempDir()
 	runs := filepath.Join(root, "runs.txt")

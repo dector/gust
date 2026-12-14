@@ -9,7 +9,8 @@ Usage:
   gust ctl [-S <socket>] <cmd>  control a running instance
   gust ctl probe                 list running instances and their URLs
   gust skill comments [run|watch]  print agent skill instructions
-  gust man [topic]              show this manual (topics: run, ctl, skill)
+  gust spec import|export      convert Gust launch commands and KDL2 specs
+  gust man [topic]              show this manual (topics: run, ctl, skill, spec)
 
 Samples:
   gust -e 'go run ./cmd/server'
@@ -21,4 +22,4 @@ Samples:
   gust skill comments watch
 
 Run "gust man run" for runner flags, "gust man ctl" for control commands,
-and "gust man skill" for agent skills.
+"gust man skill" for agent skills, and "gust man spec" for launch specs.
