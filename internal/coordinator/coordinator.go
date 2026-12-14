@@ -161,11 +161,14 @@ type processExitedEvent struct {
 }
 
 type restartCompleteEvent struct {
-	stopOnly bool
-	runID    int
-	proc     childProcess
-	output   *processOutput
-	err      error
+	stopOnly    bool
+	replacement bool
+	runID       int
+	port        int
+	startedAt   time.Time
+	proc        childProcess
+	output      *processOutput
+	err         error
 }
 
 type debouncedFSTriggerEvent struct {
@@ -290,6 +293,7 @@ type Coordinator struct {
 	commands        commandRunner
 	browserNotifier BrowserNotifier
 	readyHook       func()
+	switchApp       func(port, version int) (<-chan struct{}, func())
 	shutdownHooks   ShutdownHooks
 	events          chan any
 	done            chan struct{}
@@ -419,8 +423,14 @@ func (c *Coordinator) Shutdown() bool {
 // Run starts the coordinator loop.
 func (c *Coordinator) Run(ctx context.Context) error {
 	defer c.doneOnce.Do(func() { close(c.done) })
+	if c.cfg.GreenBlue && c.switchApp == nil {
+		return errors.New("green-blue requires a proxy app switcher")
+	}
 	state := stateStopped
+	appPort := c.cfg.AppPort
 	var proc childProcess
+	var drainDone chan struct{}
+	var drainCancel context.CancelFunc
 	var procStartedAt time.Time
 	var procOutput *processOutput
 	var lastExit *LastExit
@@ -514,17 +524,21 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		afterCancel = cancel
 		done := make(chan struct{})
 		afterDone = done
+		port := appPort
 		go func() {
 			defer close(done)
-			failure, canceled := c.runCommands(workerCtx, "after", c.cfg.After)
+			failure, canceled := c.runCommands(workerCtx, "after", c.cfg.After, port)
 			c.send(afterCompleteEvent{runID: taskRunID, failure: failure, canceled: canceled})
 		}()
 	}
 
 	startProcessWorker := func(stopOnly bool) {
-		runID++
-		workerRunID := runID
-		oldProc := proc
+		oldProc, port := proc, appPort
+		replacement := c.cfg.GreenBlue && oldProc != nil && !stopOnly
+		workerRunID := runID + 1
+		if !replacement {
+			runID = workerRunID
+		}
 		restartWorker = true
 		workerCtx, cancel := context.WithCancel(ctx)
 		restartCancel = cancel
@@ -536,8 +550,10 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			if stopOnly {
 				_, err := oldProc.Stop(workerCtx)
 				ev = restartCompleteEvent{runID: workerRunID, err: err, stopOnly: true}
+			} else if replacement {
+				ev = c.stageReplacement(workerCtx, workerRunID, port)
 			} else {
-				ev = c.restart(workerCtx, workerRunID, oldProc)
+				ev = c.restart(workerCtx, workerRunID, oldProc, port)
 			}
 			done <- ev
 			c.send(ev)
@@ -587,9 +603,10 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			beforeCancel = cancel
 			done := make(chan struct{})
 			beforeDone = done
+			port := appPort
 			go func() {
 				defer close(done)
-				failure, canceled := c.runCommands(workerCtx, "before", c.cfg.Before)
+				failure, canceled := c.runCommands(workerCtx, "before", c.cfg.Before, port)
 				c.send(beforeCompleteEvent{reason: reason, failure: failure, canceled: canceled})
 			}()
 			return
@@ -601,7 +618,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		if state == stateShuttingDown {
 			return
 		}
-		if restartWorker || beforeWorker || state == stateStarting || state == stateStopping {
+		if drainDone != nil || restartWorker || beforeWorker || state == stateStarting || state == stateStopping {
 			pendingRerun = true
 			return
 		}
@@ -631,6 +648,60 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			state = stateSleeping
 		}
 		replyWakeWaiters(err)
+	}
+
+	notifyReady := func() {
+		c.notifyBrowserReady(version)
+		if pendingTaskError != "" {
+			c.notifyBrowserError(pendingTaskError)
+		}
+	}
+
+	markReady := func(oldProc childProcess) {
+		version++
+		lastReadyIn = time.Since(procStartedAt)
+		browser = BrowserState{Ready: true, Version: version}
+		state = stateRunning
+		if c.cfg.GreenBlue {
+			drained, cancelRequests := c.switchApp(appPort, version)
+			if drained != nil {
+				if oldProc == nil {
+					cancelRequests()
+				} else {
+					drainCtx, cancel := context.WithCancel(ctx)
+					drainCancel = cancel
+					drainDone = make(chan struct{})
+					go func(done chan struct{}) {
+						defer close(done)
+						c.drainApp(drainCtx, oldProc, drained, cancelRequests)
+					}(drainDone)
+				}
+			}
+		}
+		if drainDone == nil {
+			notifyReady()
+		}
+		if c.readyHook != nil {
+			c.readyHook()
+		}
+		if c.cfg.HealthPath != "" {
+			c.log.Printf("health check passed: http://127.0.0.1:%d%s", appPort, c.cfg.HealthPath)
+			startAfterTasks(runID)
+		}
+		if waking {
+			finishWake(nil)
+		}
+	}
+
+	shutdown := func() {
+		state = stateShuttingDown
+		if drainCancel != nil {
+			drainCancel()
+		}
+		c.runShutdown(cancelFSDebounce, stopWatcher, restartCancel, restartDone, readinessCancel, proc, beforeCancel, afterCancel, beforeDone, afterDone)
+		if drainDone != nil {
+			<-drainDone
+		}
 	}
 
 	applyAutoReload := func(paused bool) {
@@ -670,7 +741,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			fsDebounceC = fsDebounceTimer.C
 		}
 		var idle <-chan time.Time
-		if c.cfg.SleepAfter > 0 && state == stateRunning && proc != nil && !afterWorker && activeRequests == 0 {
+		if c.cfg.SleepAfter > 0 && state == stateRunning && proc != nil && drainDone == nil && !afterWorker && activeRequests == 0 {
 			if idleTimer == nil {
 				idleTimer = time.NewTimer(c.cfg.SleepAfter)
 			}
@@ -681,9 +752,19 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			state = stateShuttingDown
-			c.runShutdown(cancelFSDebounce, stopWatcher, restartCancel, restartDone, readinessCancel, proc, beforeCancel, afterCancel, beforeDone, afterDone)
+			shutdown()
 			return nil
+		case <-drainDone:
+			drainCancel()
+			drainCancel = nil
+			drainDone = nil
+			if proc != nil {
+				notifyReady()
+			}
+			if pendingRerun {
+				pendingRerun = false
+				requestRestart("pending")
+			}
 		case <-fsDebounceC:
 			fsDebouncePending = false
 			c.send(debouncedFSTriggerEvent{seq: fsDebounceSeq})
@@ -840,6 +921,40 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					finishWake(errors.New(browser.Error))
 				}
 			case restartCompleteEvent:
+				if ev.replacement {
+					restartWorker = false
+					restartCancel = nil
+					restartDone = nil
+					fsSuppressRun = false
+					if ev.err == nil {
+						select {
+						case <-ev.proc.Done():
+							ev.err = errors.New("replacement exited before cutover")
+						default:
+						}
+					}
+					if ev.err != nil {
+						browser.Error = fmt.Sprintf("green-blue replacement failed: %v", ev.err)
+						c.log.Errorf("%s", browser.Error)
+						c.notifyBrowserError(browser.Error)
+						if proc == nil {
+							state = stateStopped
+						} else {
+							state = stateRunning
+						}
+					} else {
+						oldProc := proc
+						runID, appPort = ev.runID, ev.port
+						proc, procOutput, procStartedAt = ev.proc, ev.output, ev.startedAt
+						c.watchProcess(runID, proc)
+						markReady(oldProc)
+					}
+					if drainDone == nil && pendingRerun {
+						pendingRerun = false
+						requestRestart("pending")
+					}
+					continue
+				}
 				if ev.runID != runID || state == stateShuttingDown {
 					if ev.proc != nil {
 						_, _ = ev.proc.Stop(context.Background())
@@ -905,7 +1020,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					c.watchProcess(runID, proc)
 					readyCtx, cancel := context.WithCancel(ctx)
 					readinessCancel = cancel
-					go c.checkReadiness(readyCtx, runID, proc)
+					go c.checkReadiness(readyCtx, runID, proc, appPort)
 					if c.cfg.HealthPath == "" {
 						startAfterTasks(runID)
 					}
@@ -921,29 +1036,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 				readinessCancel = nil
 				fsSuppressRun = false
 				if ev.ready {
-					version++
-					lastReadyIn = time.Since(procStartedAt)
-					browser.Ready = true
-					browser.Version = version
-					browser.Error = ""
-					browser.Notice = ""
-					c.notifyBrowserReady(version)
-					if pendingTaskError != "" {
-						c.notifyBrowserError(pendingTaskError)
-					}
-					state = stateRunning
-					if c.readyHook != nil {
-						c.readyHook()
-					}
-					if c.cfg.HealthPath != "" {
-						if c.log != nil {
-							c.log.Printf("health check passed: http://127.0.0.1:%d%s", c.cfg.AppPort, c.cfg.HealthPath)
-						}
-						startAfterTasks(ev.runID)
-					}
-					if waking {
-						finishWake(nil)
-					}
+					markReady(nil)
 				} else {
 					browser.Ready = false
 					browser.Error = ev.err.Error()
@@ -985,10 +1078,11 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					ev.reply <- logsResult{}
 				}
 			case statusRequest:
-				ev.reply <- makeStatus(state, proc, procStartedAt, lastExit, c.cfg, version, browser, autoReloadPaused, lastTrigger, lastReadyIn)
+				status := makeStatus(state, proc, procStartedAt, lastExit, c.cfg, version, browser, autoReloadPaused, lastTrigger, lastReadyIn)
+				status.AppPort = appPort
+				ev.reply <- status
 			case shutdownRequested:
-				state = stateShuttingDown
-				c.runShutdown(cancelFSDebounce, stopWatcher, restartCancel, restartDone, readinessCancel, proc, beforeCancel, afterCancel, beforeDone, afterDone)
+				shutdown()
 				return nil
 			}
 		}
@@ -1040,7 +1134,7 @@ func (c *Coordinator) runShutdown(cancelFSDebounce, stopWatcher func(), restartC
 	}
 }
 
-func (c *Coordinator) restart(ctx context.Context, runID int, oldProc childProcess) restartCompleteEvent {
+func (c *Coordinator) restart(ctx context.Context, runID int, oldProc childProcess, port int) restartCompleteEvent {
 	if oldProc != nil {
 		if _, err := oldProc.Stop(ctx); err != nil {
 			return restartCompleteEvent{runID: runID, err: err}
@@ -1058,18 +1152,18 @@ func (c *Coordinator) restart(ctx context.Context, runID int, oldProc childProce
 	proc, err := c.runner.Start(process.Options{
 		Command:    c.cfg.Exec,
 		Root:       c.cfg.Root,
-		AppPort:    c.cfg.AppPort,
+		AppPort:    port,
 		HasAppPort: c.cfg.HasAppPort,
 		ProxyPort:  c.cfg.ProxyPort,
 		Stdout:     io.MultiWriter(os.Stdout, output.stdout),
 		Stderr:     io.MultiWriter(os.Stderr, output.stderr),
 	})
-	return restartCompleteEvent{runID: runID, proc: proc, output: output, err: err}
+	return restartCompleteEvent{runID: runID, port: port, startedAt: time.Now(), proc: proc, output: output, err: err}
 }
 
 // runCommands runs a task list sequentially, streaming output. It returns the
 // first failure, or canceled=true when the context was canceled.
-func (c *Coordinator) runCommands(ctx context.Context, phase string, commands []string) (*taskFailure, bool) {
+func (c *Coordinator) runCommands(ctx context.Context, phase string, commands []string, port int) (*taskFailure, bool) {
 	for _, command := range commands {
 		if c.log != nil {
 			c.log.Verbosef("%s: %s", phase, command)
@@ -1081,7 +1175,7 @@ func (c *Coordinator) runCommands(ctx context.Context, phase string, commands []
 		event, runErr := c.commands.Run(ctx, process.Options{
 			Command:    command,
 			Root:       c.cfg.Root,
-			AppPort:    c.cfg.AppPort,
+			AppPort:    port,
 			HasAppPort: c.cfg.HasAppPort,
 			ProxyPort:  c.cfg.ProxyPort,
 			Stdout:     io.MultiWriter(os.Stdout, output.stdout),
@@ -1117,10 +1211,10 @@ func (c *Coordinator) forwardWatcherEvents(w *watcher.Watcher) {
 	}
 }
 
-func (c *Coordinator) checkReadiness(ctx context.Context, runID int, proc childProcess) {
+func (c *Coordinator) checkReadiness(ctx context.Context, runID int, proc childProcess, port int) {
 	var err error
 	if c.cfg.HealthPath != "" {
-		err = c.waitForHealth(ctx, proc, c.cfg.AppPort, c.cfg.HealthPath)
+		err = c.waitForHealth(ctx, proc, port, c.cfg.HealthPath)
 	} else {
 		err = waitForStability(ctx, proc)
 	}
@@ -1152,9 +1246,17 @@ func (c *Coordinator) waitForHealth(ctx context.Context, proc childProcess, appP
 	ticker := time.NewTicker(healthInterval)
 	defer ticker.Stop()
 	client := &http.Client{Timeout: healthInterval}
+	if c.cfg.GreenBlue {
+		// A redirect could check a different deployment instead of this process.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 
 	check := func() bool {
-		resp, err := client.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			if c.log != nil {
 				c.log.Verbosef("health retry: GET %s failed: %v", url, err)

@@ -61,6 +61,8 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	fs.StringVar(&portSpec, "p", "", "app port, or app:proxy ports (? selects a free port)")
 	fs.StringVar(&cfg.HealthPath, "h", "", "health endpoint path")
 	fs.DurationVar(&cfg.SleepAfter, "sleep", 0, "stop the app after this much proxy inactivity")
+	fs.BoolVar(&cfg.GreenBlue, "green-blue", false, "use experimental green-blue restarts")
+	fs.DurationVar(&cfg.DrainTimeout, "green-blue.timeout", config.GreenBlueTimeout, "maximum time to drain old requests")
 	fs.BoolVar(&cfg.Tailscale, "T", false, "expose app port via Tailscale Serve")
 	fs.BoolVar(&tailscaleWithProxy, "TT", false, "expose proxy port via Tailscale Serve (defaults to -p PORT:?, or ?:?)")
 	fs.Var(&excludes, "exclude", "path exclude, repeatable")
@@ -135,8 +137,11 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		cfg.ProxyEnabled = proxyEnabled
 	}
 
-	var sleepSet bool
-	fs.Visit(func(f *flag.Flag) { sleepSet = sleepSet || f.Name == "sleep" })
+	var sleepSet, drainTimeoutSet bool
+	fs.Visit(func(f *flag.Flag) {
+		sleepSet = sleepSet || f.Name == "sleep"
+		drainTimeoutSet = drainTimeoutSet || f.Name == "green-blue.timeout"
+	})
 	if sleepSet {
 		if cfg.SleepAfter <= 0 {
 			fs.Usage()
@@ -166,6 +171,21 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		if !strings.HasPrefix(cfg.HealthPath, "/") {
 			fs.Usage()
 			return config.Config{}, errors.New("-h requires an absolute path starting with /")
+		}
+	}
+
+	if drainTimeoutSet && !cfg.GreenBlue {
+		fs.Usage()
+		return config.Config{}, errors.New("--green-blue.timeout requires --green-blue")
+	}
+	if cfg.GreenBlue {
+		if !cfg.ProxyEnabled || cfg.HealthPath == "" {
+			fs.Usage()
+			return config.Config{}, errors.New("--green-blue requires a proxy port (-p app:proxy or -TT) and a health endpoint (-h)")
+		}
+		if cfg.DrainTimeout <= 0 {
+			fs.Usage()
+			return config.Config{}, errors.New("--green-blue.timeout requires a positive duration (for example 15s or 15m)")
 		}
 	}
 
@@ -200,7 +220,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	return cfg, nil
 }
 
-const usageText = `Usage: gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
+const usageText = `Usage: gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
   -e <cmd>              required command, executed via /bin/sh -c
@@ -209,6 +229,10 @@ Flags:
   -p <port>             set app port, or app:proxy ports; ? selects a free port
   -h <path>             check health endpoint at path; requires app port
   --sleep <duration>    stop the idle app and wake on request; requires a proxy
+  --green-blue         experimental: switch to a ready replacement, then drain old requests;
+                       requires a proxy and -h, and the app must honor PORT
+  --green-blue.timeout <duration>
+                       maximum drain time (default 30s); requires --green-blue
   -T                    expose proxy port, or app port without proxy, via Tailscale Serve
   -TT                   enable Tailscale Serve and proxy; app uses PORT or a free port,
                         proxy uses a free port; explicit -p wins

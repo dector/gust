@@ -12,6 +12,7 @@ const (
 	ProxyRetryTimeout  = 10 * time.Second
 	ProxyRetryInterval = 200 * time.Millisecond
 	WakeTimeout        = 30 * time.Second
+	GreenBlueTimeout   = 30 * time.Second
 )
 
 // Config holds Gust runtime configuration.
@@ -24,6 +25,8 @@ type Config struct {
 	ProxyPort       int
 	ProxyEnabled    bool
 	SleepAfter      time.Duration
+	GreenBlue       bool
+	DrainTimeout    time.Duration
 	CommentsEnabled bool
 	SoundsEnabled   bool
 	SelfDev         bool

@@ -35,6 +35,7 @@ type Server struct {
 	proxyPort  int
 	closeOnce  sync.Once
 	acquireApp func(context.Context) (func(), error)
+	appRoutes  *appRoutes
 
 	statusMu        sync.RWMutex
 	statusProvider  func(context.Context) (coordinator.Status, error)
@@ -221,6 +222,9 @@ func Start(ctx context.Context, cfg config.Config, log *logger.Logger, appGate .
 	}
 
 	s := &Server{listener: ln, log: log, hub: &BrowserHub{clients: map[*browserClient]struct{}{}}, appPort: cfg.AppPort, proxyPort: cfg.ProxyPort, commentsEnabled: cfg.CommentsEnabled, soundsEnabled: cfg.SoundsEnabled, selfDev: cfg.SelfDev, commentAnchorsLegacy: cfg.CommentAnchorsLegacy, commentAnchorsTextLegacy: cfg.CommentAnchorsTextLegacy, bootID: rand.Text()}
+	if cfg.GreenBlue {
+		s.appRoutes = &appRoutes{current: newAppRoute(cfg.AppPort, 0)}
+	}
 	if cfg.SleepAfter > 0 && len(appGate) > 0 {
 		s.acquireApp = appGate[0]
 	}
@@ -303,6 +307,9 @@ func (s *Server) handler(target *url.URL) http.Handler {
 	director := rp.Director
 	rp.Director = func(r *http.Request) {
 		director(r)
+		if route, ok := r.Context().Value(appRouteKey{}).(appRouteBinding); ok {
+			r.URL.Host = net.JoinHostPort("127.0.0.1", strconv.Itoa(route.port))
+		}
 		r.Header.Del("Accept-Encoding")
 	}
 	rp.Transport = retryTransport{
@@ -311,14 +318,20 @@ func (s *Server) handler(target *url.URL) http.Handler {
 		interval: config.ProxyRetryInterval,
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
-		return injectHTMLResponse(resp, s.hub.currentVersion(), s.appPort, s.log, s.commentsEnabled, s.selfDev, s.soundsEnabled, !s.commentAnchorsLegacy, !s.commentAnchorsTextLegacy)
+		version, port := s.hub.currentVersion(), s.appPort
+		if resp.Request != nil {
+			if route, ok := resp.Request.Context().Value(appRouteKey{}).(appRouteBinding); ok {
+				version, port = route.version, route.port
+			}
+		}
+		return injectHTMLResponse(resp, version, port, s.log, s.commentsEnabled, s.selfDev, s.soundsEnabled, !s.commentAnchorsLegacy, !s.commentAnchorsTextLegacy)
 	}
 	rp.FlushInterval = -1
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		if s.log != nil {
 			s.log.Verbosef("proxy request failed: %v", err)
 		}
-		if r.Context().Err() == nil && !errors.Is(err, context.Canceled) {
+		if r.Context().Err() == nil && !errors.Is(err, context.Canceled) && (s.appRoutes == nil || s.appRoutes.isCurrent(r)) {
 			s.hub.BrowserError("proxy cannot reach app")
 		}
 		http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -424,6 +437,11 @@ func (s *Server) handler(target *url.URL) http.Handler {
 		if err := prepareBodyForRetry(r); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
+		}
+		if s.appRoutes != nil {
+			var release func()
+			r, release = s.appRoutes.bind(r)
+			defer release()
 		}
 		rp.ServeHTTP(&flushNoLengthWriter{ResponseWriter: w}, r)
 	})

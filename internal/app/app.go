@@ -52,6 +52,9 @@ func Run(ctx context.Context, args []string) error {
 	}
 
 	log := logger.New(os.Stderr, cfg.Verbose)
+	if cfg.GreenBlue {
+		log.Warnf("--green-blue is experimental; the app must honor PORT and support running two instances at once")
+	}
 	coord := coordinator.New(cfg, log)
 	var expose *exposure.Manager
 	if cfg.Tailscale {
@@ -75,6 +78,9 @@ func Run(ctx context.Context, args []string) error {
 	if proxyServer != nil {
 		coord.SetBrowserNotifier(proxyServer.BrowserHub())
 		proxyServer.SetStatusProvider(coord.Status)
+		if cfg.GreenBlue {
+			coord.SetAppSwitcher(proxyServer.SwitchApp)
+		}
 	}
 	var tailscaleURL string
 	var tailscaleURLReady <-chan string
