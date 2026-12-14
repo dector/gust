@@ -26,6 +26,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		out = io.Discard
 	}
 
+	var execs repeatableStrings
 	var excludes repeatableStrings
 	var excludeGlobs repeatableStrings
 	var optins repeatableStrings
@@ -55,7 +56,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 
 	fs := flag.NewFlagSet("gust", flag.ContinueOnError)
 	fs.SetOutput(out)
-	fs.StringVar(&cfg.Exec, "e", "", "command to execute via /bin/sh -c")
+	fs.Var(&execs, "e", "command to execute via /bin/sh -c, repeatable, fail-fast")
 	fs.Var(&befores, "e.before", "command to run before each rerun, repeatable")
 	fs.Var(&afters, "e.after", "command to run after each start, repeatable")
 	fs.StringVar(&portSpec, "p", "", "app port, or app:proxy ports (? selects a free port)")
@@ -82,10 +83,16 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		fs.Usage()
 		return config.Config{}, fmt.Errorf("unexpected argument: %s", fs.Arg(0))
 	}
-	if strings.TrimSpace(cfg.Exec) == "" {
+	if len(execs) == 0 || (len(execs) == 1 && strings.TrimSpace(execs[0]) == "") {
 		fs.Usage()
 		return config.Config{}, errors.New("missing required -e")
 	}
+	commands, err := cleanCommands(execs, "-e")
+	if err != nil {
+		fs.Usage()
+		return config.Config{}, err
+	}
+	cfg.ExecSetup, cfg.Exec = commands[:len(commands)-1], commands[len(commands)-1]
 
 	for _, value := range optins {
 		if strings.TrimSpace(value) == "" {
@@ -220,10 +227,11 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	return cfg, nil
 }
 
-const usageText = `Usage: gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
+const usageText = `Usage: gust -e <cmd> [-e <cmd>]... [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [--green-blue] [--green-blue.timeout <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
-  -e <cmd>              required command, executed via /bin/sh -c
+  -e <cmd>              required; separate /bin/sh -c commands run in order, fail-fast;
+                       the last command is the supervised app
   --e.before <cmd>      command to run before each rerun, repeatable, fail-fast
   --e.after <cmd>       command to run after each start, repeatable
   -p <port>             set app port, or app:proxy ports; ? selects a free port

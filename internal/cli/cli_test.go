@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,6 +54,23 @@ func TestParseMinimal(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("unexpected output: %q", out.String())
+	}
+}
+
+func TestParseRepeatedExec(t *testing.T) {
+	setup := []string{"  false; true # setup  ", "printf '%s' \"$PORT\""}
+	const app = "exec ./app"
+	cfg, err := ParseWithOutput([]string{"-e", setup[0], "-v", "-e=" + setup[1], "-e", app}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.ExecSetup, setup) || cfg.Exec != app {
+		t.Fatalf("exec setup = %q, app = %q; want %q then %q", cfg.ExecSetup, cfg.Exec, setup, app)
+	}
+	for _, args := range [][]string{{"-e", " ", "-e", app}, {"-e", app, "-e="}} {
+		if _, err := ParseWithOutput(args, nil); err == nil {
+			t.Fatalf("ParseWithOutput(%q) accepted a blank command", args)
+		}
 	}
 }
 

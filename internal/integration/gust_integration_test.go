@@ -183,6 +183,115 @@ func TestGenericRerunnerWithoutPort(t *testing.T) {
 	}
 }
 
+func TestRepeatedExecRunsWholeSnippetsInOrder(t *testing.T) {
+	root := t.TempDir()
+	startGust(t, root, "--exclude.glob", "*.txt",
+		"-e", `false; sleep 0.1; printf 'first\n' > steps.txt; cd /; exit 0 # end of first snippet`,
+		"-e", `test "$(cat steps.txt)" = first || exit 9; printf 'second\n' >> steps.txt # end of second snippet`,
+		"-e", `printf 'app\n' >> steps.txt; exec sleep 30`,
+		"--e.after", `touch after.txt`)
+	waitFor(t, 5*time.Second, func() bool {
+		data, _ := os.ReadFile(filepath.Join(root, "steps.txt"))
+		return string(data) == "first\nsecond\napp\n"
+	}, "ordered startup")
+	waitFor(t, 5*time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(root, "after.txt"))
+		return err == nil
+	}, "after hook")
+}
+
+func TestRepeatedExecFailureSkipsLaterCommands(t *testing.T) {
+	root := t.TempDir()
+	const failure = `printf 'setup failed\n' >&2; exit 23`
+	gp := startGust(t, root, "-e", "true", "-e", failure,
+		"-e", "touch skipped", "-e", "touch app", "--e.after", "touch after")
+	var logs map[string]any
+	waitFor(t, 5*time.Second, func() bool {
+		logs = socketRequest(t, root, map[string]string{"action": "logs"})
+		return logs["code"] == float64(23)
+	}, "failed -e output")
+	if logs["phase"] != "exec" || logs["command"] != failure || logs["stderr"] != "setup failed\n" {
+		t.Fatalf("unexpected logs: %#v; output:\n%s", logs, gp.out.String())
+	}
+	if status := socketRequest(t, root, map[string]string{"action": "status"}); status["state"] != "stopped" {
+		t.Fatalf("unexpected status: %#v", status)
+	}
+	for _, name := range []string{"skipped", "app", "after"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s should not have started; stat error = %v", name, err)
+		}
+	}
+}
+
+func TestRepeatedExecGreenBlueSetupFailureKeepsServing(t *testing.T) {
+	root := t.TempDir()
+	server := writeHTTPServer(t, root, 0, "active app")
+	const setup = `echo "$PORT" >> ports.txt; test ! -f fail.txt || exit 17`
+	startGust(t, root, "-p", "?:?", "-h", "/health", "--green-blue", "--exclude.glob", "*.txt",
+		"-e", setup, "-e", "exec go run "+server)
+	var active map[string]any
+	waitFor(t, 10*time.Second, func() bool {
+		active = socketRequest(t, root, map[string]string{"action": "status"})
+		return active["state"] == "running"
+	}, "initial green-blue readiness")
+	if err := os.WriteFile(filepath.Join(root, "fail.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resp := socketRequest(t, root, map[string]string{"action": "rerun"}); resp["status"] != "queued" {
+		t.Fatalf("rerun response: %#v", resp)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		logs := socketRequest(t, root, map[string]string{"action": "logs"})
+		return logs["code"] == float64(17) && logs["command"] == setup
+	}, "replacement setup failure")
+	status := socketRequest(t, root, map[string]string{"action": "status"})
+	if status["state"] != "running" || status["pid"] != active["pid"] || status["version"] != active["version"] {
+		t.Fatalf("replacement displaced the old app: before=%#v after=%#v", active, status)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "ports.txt"))
+	ports := strings.Fields(string(data))
+	if err != nil || len(ports) != 2 || ports[0] != fmt.Sprintf("%.0f", active["app_port"]) || ports[0] == ports[1] {
+		t.Fatalf("setup ports = %q, err = %v; want active port followed by a different port", data, err)
+	}
+	waitHTTP(t, fmt.Sprintf("http://127.0.0.1:%.0f/", active["proxy_port"]), "active app", 5*time.Second)
+}
+
+func TestRepeatedExecShutdownStopsSetup(t *testing.T) {
+	root := t.TempDir()
+	gp := startGust(t, root, "-e", `echo $$ > step.pid; exec sleep 30`, "-e", "touch app")
+	var pid int
+	waitFor(t, 5*time.Second, func() bool {
+		data, _ := os.ReadFile(filepath.Join(root, "step.pid"))
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		return pid > 0
+	}, "setup PID")
+	gp.stop(t)
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("setup process %d was not reaped: %v", pid, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "app")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("app should not have started; stat error = %v", err)
+	}
+}
+
+func TestSingleExecPreservesShellAndPID(t *testing.T) {
+	root := t.TempDir()
+	startGust(t, root, "--exclude", "shell.txt", "-e",
+		`exec > shell.txt; false; cd /; printf '%s %s %s\n' "$0" "$PWD" "$$"; exec sleep 30 # trailing comment`)
+	waitFor(t, 5*time.Second, func() bool {
+		status := socketRequest(t, root, map[string]string{"action": "status"})
+		if status["state"] != "running" {
+			return false
+		}
+		data, err := os.ReadFile(filepath.Join(root, "shell.txt"))
+		want := fmt.Sprintf("/bin/sh / %.0f\n", status["pid"])
+		if err != nil || string(data) != want {
+			t.Fatalf("shell output = %q, err = %v; want %q", data, err, want)
+		}
+		return true
+	}, "running single -e")
+}
+
 func TestAppPortWithoutProxy(t *testing.T) {
 	root := t.TempDir()
 	port := freePort(t)

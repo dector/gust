@@ -17,7 +17,8 @@ const (
 
 // Config holds Gust runtime configuration.
 type Config struct {
-	Exec            string
+	ExecSetup       []string // All but the last -e command, run before the app starts.
+	Exec            string   // The final -e command, supervised as the app.
 	Before          []string
 	After           []string
 	AppPort         int

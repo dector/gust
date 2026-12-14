@@ -149,6 +149,7 @@ func Run(ctx context.Context, args []string) error {
 		},
 	)
 	log.PrintStartup(logger.StartupConfig{
+		ExecSetup:    cfg.ExecSetup,
 		Exec:         cfg.Exec,
 		Before:       cfg.Before,
 		After:        cfg.After,

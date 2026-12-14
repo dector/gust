@@ -14,7 +14,7 @@ Real projects need code generation before a rerun: `templ generate`,
 ## CLI surface
 
 ```text
--e <cmd>              required command, executed via /bin/sh -c
+-e <cmd>              required; repeatable, ordered, fail-fast, via /bin/sh -c
 --e.before <cmd>      command to run before each rerun, repeatable, fail-fast
 --e.after <cmd>       command to run after each start, repeatable
 -p <port>             app port, or app:proxy ports
@@ -43,7 +43,8 @@ trigger
   │         → keep the old process untouched
   │         → log, browser banner, record failure for `gust ctl logs`
   ├─ stop the old process
-  ├─ start -e
+  ├─ run earlier -e commands to completion, in order, fail-fast
+  ├─ start the final -e command as the app
   ├─ if -h is set: wait for health to pass
   ├─ run --e.after commands, in order, fail-fast
   └─ increment browser version / notify reload
@@ -51,12 +52,17 @@ trigger
 
 `before` commands run before Gust stops the old process. This is the whole
 point of the feature: if codegen fails, the healthy old server keeps running.
+By contrast, earlier `-e` commands are part of starting the new app. If one
+fails, the rest of the sequence and `--e.after` are skipped. `gust ctl logs`
+records the failed command under the `exec` phase. With green-blue restarts,
+the sequence runs with the replacement's `PORT` while the old app serves;
+a failed command prevents cutover.
 
 When no old process is running (first start, or the previous process already
 exited), `before` still runs first; a failure just leaves Gust idle.
 
 When neither `-h` nor a ready check exists, `--e.after` runs immediately
-after `-e` spawns, without waiting for the 300ms stability window.
+after the final `-e` spawns, without waiting for the 300ms stability window.
 
 ## Failure semantics
 

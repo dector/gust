@@ -168,6 +168,7 @@ type restartCompleteEvent struct {
 	startedAt   time.Time
 	proc        childProcess
 	output      *processOutput
+	failure     *taskFailure
 	err         error
 }
 
@@ -208,7 +209,7 @@ type processOutput struct {
 	stderr *limitedBuffer
 }
 
-// taskFailure describes a failed before/after command.
+// taskFailure describes a failed one-shot command.
 type taskFailure struct {
 	phase   string
 	command string
@@ -921,6 +922,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					finishWake(errors.New(browser.Error))
 				}
 			case restartCompleteEvent:
+				if ev.failure != nil && (ev.replacement || ev.runID == runID) {
+					lastExit = makeTaskLastExit(ev.failure)
+				}
 				if ev.replacement {
 					restartWorker = false
 					restartCancel = nil
@@ -1140,10 +1144,17 @@ func (c *Coordinator) restart(ctx context.Context, runID int, oldProc childProce
 			return restartCompleteEvent{runID: runID, err: err}
 		}
 	}
-	select {
-	case <-ctx.Done():
-		return restartCompleteEvent{runID: runID, err: ctx.Err()}
-	default:
+	// Setup runs on the new app's port, before starting its process or readiness checks.
+	if failure, _ := c.runCommands(ctx, "exec", c.cfg.ExecSetup, port); failure != nil {
+		message := taskBrowserError(failure)
+		err := errors.New(message)
+		if failure.code == -1 && failure.err != nil {
+			err = fmt.Errorf("%s: %w", message, failure.err)
+		}
+		return restartCompleteEvent{runID: runID, failure: failure, err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return restartCompleteEvent{runID: runID, err: err}
 	}
 	output := &processOutput{
 		stdout: &limitedBuffer{limit: maxCapturedOutput},
@@ -1165,6 +1176,9 @@ func (c *Coordinator) restart(ctx context.Context, runID int, oldProc childProce
 // first failure, or canceled=true when the context was canceled.
 func (c *Coordinator) runCommands(ctx context.Context, phase string, commands []string, port int) (*taskFailure, bool) {
 	for _, command := range commands {
+		if ctx.Err() != nil {
+			return nil, true
+		}
 		if c.log != nil {
 			c.log.Verbosef("%s: %s", phase, command)
 		}
@@ -1181,7 +1195,7 @@ func (c *Coordinator) runCommands(ctx context.Context, phase string, commands []
 			Stdout:     io.MultiWriter(os.Stdout, output.stdout),
 			Stderr:     io.MultiWriter(os.Stderr, output.stderr),
 		})
-		if runErr != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil, true
 		}
 		if runErr != nil {

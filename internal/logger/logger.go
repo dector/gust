@@ -118,6 +118,7 @@ func isTerminal(out io.Writer) bool {
 
 // StartupConfig is the subset of runtime config printed at startup.
 type StartupConfig struct {
+	ExecSetup    []string
 	Exec         string
 	Before       []string
 	After        []string
@@ -136,6 +137,9 @@ func (l *Logger) PrintStartup(cfg StartupConfig, socketPath string, keysEnabled 
 	}
 	l.startupLine("-------------------- gust --------------------", ansiBold+ansiCyan)
 	l.startupBlank()
+	for _, command := range cfg.ExecSetup {
+		l.Printf("exec: %s", command)
+	}
 	l.Printf("exec: %s", cfg.Exec)
 	for _, command := range cfg.Before {
 		l.Printf("before: %s", command)

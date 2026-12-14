@@ -1,13 +1,14 @@
 gust run - run and watch a command
 
 Usage:
-  gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]...
+  gust -e <cmd> [-e <cmd>]... [--e.before <cmd>]... [--e.after <cmd>]...
        [-p <port>|<app:proxy>] [-h <path>] [-T|-TT]
        [--green-blue] [--green-blue.timeout <duration>]
        [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
-  -e <cmd>              required command, executed via /bin/sh -c
+  -e <cmd>              required; separate /bin/sh -c commands run in order, fail-fast;
+                        the last command is the supervised app
   --e.before <cmd>      command to run before each rerun, repeatable, fail-fast
   --e.after <cmd>       command to run after each start, repeatable
   -p <port>             set app port, or app:proxy ports; ? selects a free port
@@ -30,6 +31,7 @@ Flags:
 
 Samples:
   gust -e 'go run ./cmd/server'
+  gust -e 'go test ./...' -e 'go run ./cmd/server'
   gust -e 'go run ./cmd/server' --e.before 'templ generate' --e.before 'sqlc generate'
   gust -e 'go run ./cmd/server' --e.after 'notify-send reloaded'
   gust -e 'go run ./cmd/server' -p 8080:5000 -h /health
@@ -47,6 +49,11 @@ Keys (when stdin is a terminal):
   i  toggle info logs
   D  toggle browser debug lines (proxy mode)
   q  quit
+
+Each -e runs in the project directory with the app's environment. Changes to
+shell variables or directory do not carry over. Only the last -e is checked
+for readiness. Unlike --e.before, the -e sequence normally starts after
+stopping the old app; with green-blue it stages the replacement instead.
 
 Use -p '?' for a free app port, or -p '?:?' for free app and proxy ports.
 The first candidate is path-derived, so ports stay stable when available;
