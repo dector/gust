@@ -60,6 +60,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	fs.Var(&afters, "e.after", "command to run after each start, repeatable")
 	fs.StringVar(&portSpec, "p", "", "app port, or app:proxy ports (? selects a free port)")
 	fs.StringVar(&cfg.HealthPath, "h", "", "health endpoint path")
+	fs.DurationVar(&cfg.SleepAfter, "sleep", 0, "stop the app after this much proxy inactivity")
 	fs.BoolVar(&cfg.Tailscale, "T", false, "expose app port via Tailscale Serve")
 	fs.BoolVar(&tailscaleWithProxy, "TT", false, "expose proxy port via Tailscale Serve (defaults to -p PORT:?, or ?:?)")
 	fs.Var(&excludes, "exclude", "path exclude, repeatable")
@@ -134,6 +135,19 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 		cfg.ProxyEnabled = proxyEnabled
 	}
 
+	var sleepSet bool
+	fs.Visit(func(f *flag.Flag) { sleepSet = sleepSet || f.Name == "sleep" })
+	if sleepSet {
+		if cfg.SleepAfter <= 0 {
+			fs.Usage()
+			return config.Config{}, errors.New("--sleep requires a positive duration (for example 15m)")
+		}
+		if !cfg.ProxyEnabled {
+			fs.Usage()
+			return config.Config{}, errors.New("--sleep requires a proxy port (-p app:proxy or -TT)")
+		}
+	}
+
 	if cfg.SelfDev && (!cfg.CommentsEnabled || !cfg.ProxyEnabled) {
 		fs.Usage()
 		return config.Config{}, errors.New("--optin dev requires --optin comments and a proxy port (-p app:proxy)")
@@ -186,7 +200,7 @@ func ParseWithOutput(args []string, out io.Writer) (config.Config, error) {
 	return cfg, nil
 }
 
-const usageText = `Usage: gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
+const usageText = `Usage: gust -e <cmd> [--e.before <cmd>]... [--e.after <cmd>]... [-p <port>|<app:proxy>] [-h <path>] [--sleep <duration>] [-T|-TT] [--exclude <path>] [--exclude.glob <glob>] [--optin <feature>]... [-v]
 
 Flags:
   -e <cmd>              required command, executed via /bin/sh -c
@@ -194,6 +208,7 @@ Flags:
   --e.after <cmd>       command to run after each start, repeatable
   -p <port>             set app port, or app:proxy ports; ? selects a free port
   -h <path>             check health endpoint at path; requires app port
+  --sleep <duration>    stop the idle app and wake on request; requires a proxy
   -T                    expose proxy port, or app port without proxy, via Tailscale Serve
   -TT                   enable Tailscale Serve and proxy; app uses PORT or a free port,
                         proxy uses a free port; explicit -p wins

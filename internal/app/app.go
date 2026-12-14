@@ -67,7 +67,7 @@ func Run(ctx context.Context, args []string) error {
 	serviceCtx, stopServices := context.WithCancel(ctx)
 	defer stopServices()
 
-	proxyServer, err := proxy.Start(serviceCtx, cfg, log)
+	proxyServer, err := proxy.Start(serviceCtx, cfg, log, coord.AcquireApp)
 	if err != nil {
 		return err
 	}

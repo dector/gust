@@ -32,6 +32,7 @@ gust -e 'go run ./cmd/server' --e.after 'notify-send reloaded'
 gust -e 'go run ./cmd/server' -p 8080
 gust -e 'go run ./cmd/server' -p 8080:5000
 gust -e 'go run ./cmd/server' -p 8080:5000 -h /health
+gust -e 'go run ./cmd/server' -p 8080:5000 --sleep 15m
 gust -e 'go run ./cmd/server' -p 8080 -h /health -T
 gust -e 'go run ./cmd/server' -p 8080:5000 -h /health -T
 gust -e 'go run ./cmd/server' -p '?:?' -h /health -T
@@ -49,6 +50,7 @@ Flags:
 - `--e.after <cmd>`: repeatable command to run after each start.
 - `-p <port>`: optional app port, or `app:proxy` ports. `?` asks the OS for a free port (for example `-p '?'`, `-p '?:?'`, `-p '8080:?'`). `?` starts at a path-derived port and probes for a free one, so ports stay the same across launches when available. An empty proxy slot (`-p '?:'`) disables the proxy; an empty app slot cannot be proxied because Gust cannot discover the server's default port. Without `-p`, the app chooses its own port. When an app port is set, Gust passes it to the child as `PORT` (overriding any inherited `PORT`); the app must listen on that port. The proxy port is passed as `GUST_PROXY_PORT`. Without `-p` or `-TT`, Gust leaves `PORT` unchanged. There is a small race between choosing ports and the app/proxy binding them.
 - `-h <path>`: optional health endpoint. Requires an app port.
+- `--sleep <duration>`: stop the app after this much idle time (for example `15m`). Off by default. Requires a proxy (`-p app:proxy` or `-TT`).
 - `-T`: expose the reload-proxy port through Tailscale Serve when enabled; otherwise expose the app port. Requires `-p`; no argument.
 - `-TT`: enables Tailscale Serve and the proxy. Uses inherited `PORT` for the app server if non-empty; otherwise selects a stable free app port. The proxy always gets a separate stable free port. Invalid `PORT` values are rejected. If `-p` is also provided, its port selection wins and `-TT` acts as `-T`.
 - `--exclude <path>`: repeatable watched-path exclude.
@@ -60,6 +62,21 @@ Flags:
 `--exclude` values are relative path prefixes. Use them for directories or whole subtrees, for example `--exclude frontend/node_modules`.
 
 `--exclude.glob` values use Go filepath glob syntax and are matched against both the project-relative path and the file basename. The pattern must match the whole value. `*` does not cross `/`, so `assets/*.tmp` matches `assets/cache.tmp` but not `assets/nested/cache.tmp`. A basename glob like `*_templ.go` matches files with that name pattern in any directory.
+
+### Stop idle apps with `--sleep`
+
+Gust starts the app immediately. The idle countdown starts when the app is
+ready and no app requests are in flight, or when the last one finishes. App
+WebSockets and streams keep the app awake, but Gust's own status and reload
+traffic doesn't count.
+
+When the app stops, Gust and the proxy stay up. The next request through the
+proxy wakes the app and waits for it to start. Concurrent requests share the
+same startup. If waking fails or times out, the proxy returns HTTP `503`.
+
+An explicit reload (`r` or `gust ctl rerun`) also wakes the app. File changes
+and requests sent directly to the app port don't. Waking starts a fresh process,
+so state stored only in memory is lost.
 
 ## Developing Gust's own panel
 

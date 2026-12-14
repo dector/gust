@@ -27,13 +27,14 @@ import (
 
 // Server is Gust's development HTTP proxy.
 type Server struct {
-	server    *http.Server
-	listener  net.Listener
-	log       *logger.Logger
-	hub       *BrowserHub
-	appPort   int
-	proxyPort int
-	closeOnce sync.Once
+	server     *http.Server
+	listener   net.Listener
+	log        *logger.Logger
+	hub        *BrowserHub
+	appPort    int
+	proxyPort  int
+	closeOnce  sync.Once
+	acquireApp func(context.Context) (func(), error)
 
 	statusMu        sync.RWMutex
 	statusProvider  func(context.Context) (coordinator.Status, error)
@@ -200,8 +201,9 @@ func (c *browserClient) write(data []byte) error {
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
-// Start binds and starts the proxy when proxy mode is enabled.
-func Start(ctx context.Context, cfg config.Config, log *logger.Logger) (*Server, error) {
+// Start binds and starts the proxy when proxy mode is enabled. An optional
+// app gate tracks requests and waits for a sleeping app to wake up.
+func Start(ctx context.Context, cfg config.Config, log *logger.Logger, appGate ...func(context.Context) (func(), error)) (*Server, error) {
 	if !cfg.ProxyEnabled {
 		return nil, nil
 	}
@@ -219,6 +221,9 @@ func Start(ctx context.Context, cfg config.Config, log *logger.Logger) (*Server,
 	}
 
 	s := &Server{listener: ln, log: log, hub: &BrowserHub{clients: map[*browserClient]struct{}{}}, appPort: cfg.AppPort, proxyPort: cfg.ProxyPort, commentsEnabled: cfg.CommentsEnabled, soundsEnabled: cfg.SoundsEnabled, selfDev: cfg.SelfDev, commentAnchorsLegacy: cfg.CommentAnchorsLegacy, commentAnchorsTextLegacy: cfg.CommentAnchorsTextLegacy, bootID: rand.Text()}
+	if cfg.SleepAfter > 0 && len(appGate) > 0 {
+		s.acquireApp = appGate[0]
+	}
 	s.server = &http.Server{
 		Addr:    addr,
 		Handler: s.handler(target),
@@ -400,6 +405,21 @@ func (s *Server) handler(target *url.URL) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/__gust/") {
 			http.NotFound(w, r)
 			return
+		}
+		if s.acquireApp != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), config.WakeTimeout)
+			release, err := s.acquireApp(ctx)
+			cancel()
+			if err != nil {
+				if r.Context().Err() == nil {
+					if s.log != nil {
+						s.log.Verbosef("waiting for app: %v", err)
+					}
+					http.Error(w, "app unavailable", http.StatusServiceUnavailable)
+				}
+				return
+			}
+			defer release()
 		}
 		if err := prepareBodyForRetry(r); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)

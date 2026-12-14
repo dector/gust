@@ -25,6 +25,7 @@ const (
 	TriggerManual  TriggerSource = "manual"
 	TriggerAgent   TriggerSource = "agent"
 	TriggerFS      TriggerSource = "filesystem"
+	TriggerWake    TriggerSource = "wake"
 )
 
 type internalState string
@@ -35,6 +36,8 @@ const (
 	stateWaitingReady internalState = "waiting_ready"
 	stateRunning      internalState = "running"
 	stateStopping     internalState = "stopping"
+	stateGoingToSleep internalState = "going_to_sleep"
+	stateSleeping     internalState = "sleeping"
 	stateShuttingDown internalState = "shutting_down"
 )
 
@@ -45,6 +48,7 @@ const (
 	ExternalRunning      ExternalState = "running"
 	ExternalRestarting   ExternalState = "restarting"
 	ExternalStopped      ExternalState = "stopped"
+	ExternalSleeping     ExternalState = "sleeping"
 	ExternalShuttingDown ExternalState = "shutting_down"
 )
 
@@ -157,10 +161,11 @@ type processExitedEvent struct {
 }
 
 type restartCompleteEvent struct {
-	runID  int
-	proc   childProcess
-	output *processOutput
-	err    error
+	stopOnly bool
+	runID    int
+	proc     childProcess
+	output   *processOutput
+	err      error
 }
 
 type debouncedFSTriggerEvent struct {
@@ -443,6 +448,16 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	var lastReadyIn time.Duration
 	var autoReloadPaused bool
 	var autoReloadMissedFS bool
+	var idleTimer *time.Timer
+	defer func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}()
+	var activeRequests int
+	var wakeWaiters map[chan error]struct{}
+	var wakeOnStop TriggerSource
+	var waking bool
 	infoEnabled := c.cfg.Info
 	browser := BrowserState{}
 
@@ -506,6 +521,29 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		}()
 	}
 
+	startProcessWorker := func(stopOnly bool) {
+		runID++
+		workerRunID := runID
+		oldProc := proc
+		restartWorker = true
+		workerCtx, cancel := context.WithCancel(ctx)
+		restartCancel = cancel
+		done := make(chan restartCompleteEvent, 1)
+		restartDone = done
+		go func() {
+			defer cancel()
+			var ev restartCompleteEvent
+			if stopOnly {
+				_, err := oldProc.Stop(workerCtx)
+				ev = restartCompleteEvent{runID: workerRunID, err: err, stopOnly: true}
+			} else {
+				ev = c.restart(workerCtx, workerRunID, oldProc)
+			}
+			done <- ev
+			c.send(ev)
+		}()
+	}
+
 	startRestart := func(reason string) {
 		if state == stateShuttingDown {
 			return
@@ -520,24 +558,21 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		if c.log != nil {
 			c.log.Verbosef("restart requested: %s", reason)
 		}
-		runID++
-		restartRunID := runID
-		oldProc := proc
-		if oldProc == nil {
+		if proc == nil {
 			state = stateStarting
 		} else {
 			state = stateStopping
 		}
-		restartWorker = true
-		workerCtx, cancel := context.WithCancel(ctx)
-		restartCancel = cancel
-		done := make(chan restartCompleteEvent, 1)
-		restartDone = done
-		go func() {
-			ev := c.restart(workerCtx, restartRunID, oldProc)
-			done <- ev
-			c.send(ev)
-		}()
+		startProcessWorker(false)
+	}
+
+	startSleep := func() {
+		cancelFSDebounce()
+		autoReloadMissedFS = false
+		pendingRerun = false
+		state = stateGoingToSleep
+		browser.Ready = false
+		startProcessWorker(true)
 	}
 
 	beginRerun := func(reason string) {
@@ -577,6 +612,27 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		beginRerun(reason)
 	}
 
+	startWake := func(source TriggerSource) {
+		waking = true
+		pendingTrigger = source
+		beginRerun("wake sleeping app")
+	}
+
+	replyWakeWaiters := func(err error) {
+		for reply := range wakeWaiters {
+			reply <- err
+		}
+		clear(wakeWaiters)
+	}
+
+	finishWake := func(err error) {
+		waking = false
+		if err != nil && proc == nil {
+			state = stateSleeping
+		}
+		replyWakeWaiters(err)
+	}
+
 	applyAutoReload := func(paused bool) {
 		if paused == autoReloadPaused {
 			return
@@ -613,6 +669,16 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		if fsDebounceTimer != nil && fsDebouncePending {
 			fsDebounceC = fsDebounceTimer.C
 		}
+		var idle <-chan time.Time
+		if c.cfg.SleepAfter > 0 && state == stateRunning && proc != nil && !afterWorker && activeRequests == 0 {
+			if idleTimer == nil {
+				idleTimer = time.NewTimer(c.cfg.SleepAfter)
+			}
+			idle = idleTimer.C
+		} else if idleTimer != nil {
+			idleTimer.Stop()
+			idleTimer = nil
+		}
 		select {
 		case <-ctx.Done():
 			state = stateShuttingDown
@@ -621,10 +687,36 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		case <-fsDebounceC:
 			fsDebouncePending = false
 			c.send(debouncedFSTriggerEvent{seq: fsDebounceSeq})
+		case <-idle:
+			startSleep()
 		case raw := <-c.events:
 			switch ev := raw.(type) {
+			case beginAppRequest:
+				activeRequests++
+				if waking || state == stateGoingToSleep || state == stateSleeping {
+					if wakeWaiters == nil {
+						wakeWaiters = make(map[chan error]struct{})
+					}
+					wakeWaiters[ev.reply] = struct{}{}
+					if state == stateSleeping {
+						startWake(TriggerWake)
+					}
+				} else {
+					ev.reply <- nil
+				}
+			case endAppRequest:
+				activeRequests--
+				delete(wakeWaiters, ev.reply)
 			case triggerEvent:
-				if state == stateShuttingDown {
+				if waking || state == stateGoingToSleep || state == stateSleeping {
+					if ev.source != TriggerFS {
+						switch state {
+						case stateGoingToSleep:
+							wakeOnStop = ev.source
+						case stateSleeping:
+							startWake(ev.source)
+						}
+					}
 					continue
 				}
 				if ev.source == TriggerFS {
@@ -690,6 +782,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					} else {
 						state = stateRunning
 					}
+					if waking {
+						finishWake(errors.New(browser.Notice))
+					}
 					continue
 				}
 				startRestart(ev.reason)
@@ -741,6 +836,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 				if !restartWorker {
 					state = stateStopped
 				}
+				if waking {
+					finishWake(errors.New(browser.Error))
+				}
 			case restartCompleteEvent:
 				if ev.runID != runID || state == stateShuttingDown {
 					if ev.proc != nil {
@@ -751,6 +849,35 @@ func (c *Coordinator) Run(ctx context.Context) error {
 				restartWorker = false
 				restartCancel = nil
 				restartDone = nil
+				if ev.stopOnly {
+					if ev.err != nil && c.log != nil {
+						c.log.Warnf("idle shutdown: %v", ev.err)
+					}
+					select {
+					case <-proc.Done():
+						proc = nil
+						state = stateSleeping
+						if c.log != nil {
+							c.log.Printf("app sleeping; waiting for a request or manual rerun")
+						}
+						if wakeOnStop != "" {
+							startWake(wakeOnStop)
+						} else if len(wakeWaiters) > 0 {
+							startWake(TriggerWake)
+						}
+					default:
+						state = stateRunning
+						browser.Ready = browser.Error == "" && browser.Notice == ""
+						c.watchProcess(runID, proc)
+						replyWakeWaiters(ev.err)
+						if wakeOnStop != "" {
+							pendingTrigger = wakeOnStop
+							requestRestart("manual rerun")
+						}
+					}
+					wakeOnStop = ""
+					continue
+				}
 				if ev.err != nil {
 					proc = nil
 					state = stateStopped
@@ -761,6 +888,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 					c.notifyBrowserError(browser.Error)
 					if c.log != nil {
 						c.log.Errorf("restart failed: %v", ev.err)
+					}
+					if waking {
+						finishWake(ev.err)
 					}
 				} else {
 					proc = ev.proc
@@ -811,6 +941,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 						}
 						startAfterTasks(ev.runID)
 					}
+					if waking {
+						finishWake(nil)
+					}
 				} else {
 					browser.Ready = false
 					browser.Error = ev.err.Error()
@@ -824,6 +957,11 @@ func (c *Coordinator) Run(ctx context.Context) error {
 						state = stateStopped
 					default:
 						state = stateRunning
+					}
+					if waking {
+						finishWake(ev.err)
+						// A failed cold start should be retryable on the next visit.
+						startSleep()
 					}
 				}
 				if pendingRerun && state != stateShuttingDown {
@@ -1139,6 +1277,8 @@ func externalState(state internalState) ExternalState {
 		return ExternalShuttingDown
 	case stateStopped:
 		return ExternalStopped
+	case stateSleeping:
+		return ExternalSleeping
 	default:
 		return ExternalRestarting
 	}
